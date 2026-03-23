@@ -1,0 +1,149 @@
+import pandas as pd
+import numpy as np
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import math
+
+EXCEL_FILE = "R01_DB_EARTH_Complete 18 7 25_MFP 20251001 (2).xlsx"
+SHEET_VLCD4 = 'MIAMI CD4+VL 20251001'
+
+# Load data
+df = pd.read_excel(EXCEL_FILE, sheet_name=SHEET_VLCD4, engine='openpyxl')
+df.columns = [str(c).strip() for c in df.columns]
+
+df['PARTICIPANT_ID'] = df['STUDY ID'].astype(str)
+df = df[df['PARTICIPANT_ID'].str.upper().str.startswith('CP')].copy()
+
+df['AGE_MONTHS'] = pd.to_numeric(df['Age in Months'], errors='coerce')
+
+# Parse viral load detected only
+
+def parse_vl(val):
+    if pd.isna(val):
+        return np.nan
+    if isinstance(val, (int,float,np.number)):
+        v=float(val); return v if v>1 else np.nan
+    s=str(val).strip().lower()
+    if s in ['ud','undetectable','not detected','nd','na','nm','pending','p']:
+        return np.nan
+    if s.startswith('<') or s.startswith('<=') or s.startswith('≤'):
+        return np.nan
+    try:
+        return float(s.replace(',',''))
+    except:
+        return np.nan
+
+df['VL_num'] = df['Viral Load cp/mL'].apply(parse_vl)
+
+sub = df[~df['AGE_MONTHS'].isna()].copy()
+
+# Variable binning rules
+max_age = float(np.nanmax(sub['AGE_MONTHS'])) if sub['AGE_MONTHS'].notna().any() else 24.0
+bins_3 = [0,3,6,9,12,15,18,21,24]
+labels_3 = [f"{bins_3[i]}–{bins_3[i+1]}" for i in range(len(bins_3)-1)]
+if max_age > 24:
+    upper_edge = int(math.ceil(max_age/6.0)*6)
+    bins_6 = list(range(24, upper_edge+6, 6))
+    labels_6 = [f"{bins_6[i]}–{bins_6[i+1]}" for i in range(len(bins_6)-1)]
+else:
+    bins_6 = [24, 30]
+    labels_6 = []
+
+sub['BIN_LABEL'] = pd.NA
+mask_0_24 = sub['AGE_MONTHS'] <= 24
+sub.loc[mask_0_24, 'BIN_LABEL'] = pd.cut(sub.loc[mask_0_24, 'AGE_MONTHS'], bins=bins_3, labels=labels_3, right=True, include_lowest=True).astype('object')
+mask_gt_24 = sub['AGE_MONTHS'] > 24
+if labels_6:
+    sub.loc[mask_gt_24, 'BIN_LABEL'] = pd.cut(sub.loc[mask_gt_24, 'AGE_MONTHS'], bins=bins_6, labels=labels_6, right=True, include_lowest=False).astype('object')
+
+# Aggregate mean within bins
+sub_b = sub.dropna(subset=['BIN_LABEL']).copy()
+agg = sub_b.dropna(subset=['VL_num']).groupby(['PARTICIPANT_ID','BIN_LABEL'])['VL_num'].mean().reset_index()
+agg['VL_log10'] = np.log10(agg['VL_num'])
+col_order = labels_3 + labels_6
+col_order = [c for c in col_order if c in set(agg['BIN_LABEL'])]
+
+pids = np.sort(sub_b['PARTICIPANT_ID'].unique())
+mat = pd.DataFrame(index=pids, columns=col_order, dtype=float)
+for _, row in agg.iterrows():
+    mat.at[row['PARTICIPANT_ID'], row['BIN_LABEL']] = row['VL_log10']
+
+# Cluster rows
+try:
+    from scipy.cluster.hierarchy import linkage, leaves_list
+    vals = mat.values
+    n = vals.shape[0]
+    dist = np.zeros((n,n), dtype=float)
+    for i in range(n):
+        xi = vals[i,:]
+        for j in range(i+1,n):
+            xj = vals[j,:]
+            mask = ~np.isnan(xi) & ~np.isnan(xj)
+            if mask.sum() >= 2:
+                r = np.corrcoef(xi[mask], xj[mask])[0,1]
+                d = 1 - (0 if np.isnan(r) else r)
+            else:
+                d = 1
+            dist[i,j] = dist[j,i] = d
+    iu = np.triu_indices(n,1)
+    Z = linkage(dist[iu], method='average')
+    order_idx = leaves_list(Z)
+    ordered = mat.index.values[order_idx]
+except Exception:
+    ordered = mat.index
+
+matc = mat.loc[ordered]
+mat.to_csv('cp_vl_heatmap_matrix_log10_binned.csv')
+matc.to_csv('cp_vl_heatmap_matrix_log10_binned_clustered.csv')
+
+# Plot function with larger fonts
+
+def plot_large_fonts(M, png, pdf, title):
+    data = M.values.astype(float)
+    cmap = plt.cm.viridis.copy(); cmap.set_bad('#f0f0f0')
+    r,c = data.shape
+    fig_w = max(12, min(26, 0.32*c + 6))
+    fig_h = max(8, min(22, 0.26*r + 4))
+    fig, ax = plt.subplots(figsize=(fig_w, fig_h))
+    im = ax.imshow(data, aspect='auto', interpolation='nearest', cmap=cmap)
+
+    y_font = 12 if r <= 40 else 10
+    x_font = 12
+    label_font = 16
+    title_font = 18
+    cbar_font = 13
+
+    if r <= 40:
+        ax.set_yticks(np.arange(r)); ax.set_yticklabels(M.index, fontsize=y_font)
+    else:
+        step=max(1,r//35); idx=np.arange(0,r,step)
+        ax.set_yticks(idx); ax.set_yticklabels(M.index[idx], fontsize=y_font)
+
+    xt=np.arange(c); step=1 if c<=18 else 2
+    ax.set_xticks(xt[::step]); ax.set_xticklabels(M.columns[::step], rotation=45, ha='right', fontsize=x_font)
+
+    ax.set_xlabel('Age bins (months)', fontsize=label_font)
+    ax.set_ylabel('Participant (clustered)', fontsize=label_font)
+    ax.set_title(title, fontsize=title_font, pad=12)
+
+    cbar = fig.colorbar(im, ax=ax, fraction=0.025, pad=0.02)
+    cbar.set_label('log10(HIV RNA copies/mL) — bin mean (detected only)', fontsize=cbar_font)
+    cbar.ax.tick_params(labelsize=cbar_font)
+
+    for spine in ax.spines.values():
+        spine.set_linewidth(1.2)
+
+    plt.tight_layout()
+    fig.savefig(png, dpi=300)
+    fig.savefig(pdf)
+    plt.close(fig)
+
+# Full binned heatmap with larger fonts
+plot_large_fonts(matc, 'cp_vl_heatmap_binned_clustered_largefonts.png', 'cp_vl_heatmap_binned_clustered_largefonts.pdf', 'CP cohort: VL heatmap (log10) — 3‑mo ≤24m; 6‑mo >24m — clustered (large fonts)')
+
+# 0–24 months subset with larger fonts
+bins_0_24 = [c for c in matc.columns if '–' in c and int(c.split('–')[0]) < 24 and int(c.split('–')[1]) <= 24]
+plot_large_fonts(matc[bins_0_24], 'cp_vl_heatmap_binned_0_24mo_clustered_largefonts.png', 'cp_vl_heatmap_binned_0_24mo_clustered_largefonts.pdf', 'CP cohort: VL heatmap (log10) — 0–24m (3‑mo bins) — clustered (large fonts)')
+
+print({'done': True})
